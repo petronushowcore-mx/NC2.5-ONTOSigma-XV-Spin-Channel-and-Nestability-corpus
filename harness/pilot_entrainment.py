@@ -18,10 +18,10 @@ What this pilot shows:
   * the sealed-c falsification discipline (companion Proposition 3.8) operating on
     genuinely simulated events -- calibration events, a frozen c, disjoint holdout
     events, and a corrupted-data negative control that the discipline catches;
-  * the zero-spin and spurious-cancellation controls: a gradient world (maintenance
-    without circulation) is correctly REJECTED by the norm-mode zero-spin clause,
-    and a counter-rotating world shows net-circulation cancelling while the norm
-    reading stays alive.
+  * cancellation controls: a gradient world has positive maintenance and norm
+    readings despite zero net circulation, so pricing its maintenance by net
+    circulation is rejected; a counter-rotating world also has cancelling net
+    circulation and a live norm reading. Neither is a norm-mode zero-spin event.
 
 What this pilot does NOT show: the Bridge Law for any physical system. The linear
 maintenance-vs-circulation mechanism in the vortex family is built into the synthetic
@@ -176,6 +176,8 @@ def selftest():
           "N2: halving the quadrature must not move sigma/Lambda beyond tolerance")
     m_lo = hold_station_work(vortex(3.0), n_steps=PARAMS["N_STEP"] // 2)
     m_hi = hold_station_work(vortex(3.0))
+    check(all(math.isfinite(m) and m > 0 for m in (m_lo, m_hi)),
+          "N2: effort readings must be finite and strictly positive")
     check(abs(m_hi - m_lo) / m_hi < rel,
           "N2: halving the time step must not move the effort reading beyond tolerance")
     results.append("N2 convergence gate (quadrature + integrator): OK")
@@ -209,6 +211,7 @@ def selftest():
 
     # --- N5: sealed-c discipline on simulated events (the key demonstration) --
     # events: kappa sweep; M from dynamics, sigma from the field -- independent paths.
+    # These positive vortices have one tangential sign: norm and |net| coincide.
     events = {}
     for kappa in (1.0, 2.0, 3.0, 4.0, 5.0):
         s, _, _ = field_readings(vortex(kappa))
@@ -225,16 +228,20 @@ def selftest():
           "N5: a corrupted holdout event must break the sealed-c fit (discipline has teeth)")
     results.append("N5 sealed-c calibration/holdout on simulated events (+corruption caught): OK")
 
-    # --- N6: zero-spin control -- maintenance without circulation is REJECTED --
+    # --- N6: net cancellation is not a zero norm reading -------------------
     g = gradient(3.0)
-    s_g, _, _ = field_readings(g)
+    s_g, lam_g, _ = field_readings(g)
     m_g = maintenance(g)
     check(abs(s_g) < ab, "N6: gradient field must read zero circulation")
+    # u.t = -3*sin(theta); its absolute line integral is 12*R, not zero.
+    check(abs(lam_g - 12 * R) < ab,
+          "N6: gradient norm must equal 12*R despite cancelling net circulation")
     check(m_g > 10 * ab, "N6: holding against a drift still costs real effort")
+    # Apply the interval arithmetic to net readings as a cancellation diagnostic;
+    # this is not Proposition 3.8(c)'s norm-mode zero-spin fixture.
     check(falsified_over_class([events[3.0], (m_g, abs(s_g))], tol),
-          "N6: the norm-mode zero-spin clause must REJECT circulation-pricing of a "
-          "world whose maintenance is not circulation-carried")
-    results.append("N6 zero-spin control: gradient world correctly rejected: OK")
+          "N6: no shared c may price these events by absolute NET circulation")
+    results.append("N6 net-circulation pricing rejected; gradient norm remains positive: OK")
 
     # --- N7: spurious cancellation -- net-circulation blind, norm alive -------
     s_t, lam_t, _ = field_readings(two_cell(2.0))

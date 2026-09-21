@@ -5,9 +5,11 @@ Stdlib only (fractions.Fraction). -O-safe (uses check(), not assert).
 The Bridge Law  M^cost = c * |sigma^(M)|  is a DECLARED structural law (companion
 Theorem 2 / §3.2). This module enforces its EMPIRICAL-mode falsifier, NOT the law:
 
-  - A SINGLE event never falsifies the law (c := M/|sigma| fits any one event).
-  - Empirical content requires >= 2 events of one declared class. Two distinct
-    tests: under a SEALED c the law fails iff some event misfits it (clause (a));
+  - One event with M > 0 and |sigma| > 0 fits an UNSEALED c := M/|sigma|.
+    This does not prevent a single-event violation of a SEALED c or a zero-reading
+    violation. At eps=0, M=0 with |sigma|>0 admits no strictly positive c either.
+  - The free-c CLASS API requires >= 2 events of one declared class. Under a
+    SEALED c, one or more events suffice: any misfit falsifies it (clause (a));
     the free-c CLASS falsifier declares FALSIFIED iff NO c > 0 fits every event
     within eps (clause (b)).
   - Discipline: c is sealed before the events it is scored against -- declared in
@@ -102,10 +104,12 @@ def feasible_c_interval(events, eps):
 def falsified_over_class(events, eps):
     """Class-level falsifier: with a sealed-but-unknown c, is there ANY c > 0 fitting
     every event within eps? The law is FALSIFIED on the class iff NO such c exists.
-    Requires >= 2 events (a single positive-|sigma| event is always fittable). An event
-    set with no positive-|sigma| event (all zero-circulation within tolerance) does not
+    Requires >= 2 events by this class API contract. A single event with M>0 and
+    |sigma|>0 fits an unsealed c, but zero readings and exact zero-cost boundaries
+    can be infeasible even alone; feasible_c_interval also handles such singletons.
+    A set with no positive-|sigma| event (all zero readings within tolerance) does not
     constrain c and is NOT falsified ('not a test'). Returns True iff FALSIFIED."""
-    check(len(events) >= 2, "multi-event falsifier requires >= 2 events (one event always fits)")
+    check(len(events) >= 2, "class falsifier API requires >= 2 events")
     # a single (M>0, |sigma|>0) event alone is trivially fittable; enforce the >=2 discipline
     return feasible_c_interval(events, eps) is None
 
@@ -309,16 +313,16 @@ def selftest():
     check(falsified_over_class(ev_zero, eps), "B3: |sigma|=0 & M>0 must falsify")
     results.append("B3 zero-spin control (|sigma|=0, M>0): FALSIFIED: OK")
 
-    # --- B4: single event is NOT a test (must require >= 2) ---------------
+    # --- B4: class API requires >= 2; positive singleton fits free c -----
     try:
         falsified_over_class([(F(3), F(7))], eps)
-        raise RuntimeError("a single event must not be accepted as a falsifier")
+        raise RuntimeError("class falsifier API must reject a single event")
     except AssertionError:
         pass
-    # and a single event is always fittable by c := M/|sigma|
+    # this positive-cost, positive-reading event fits an unsealed c := M/|sigma|
     check(consistent_with_sealed_c([(F(3), F(7))], F(3) / F(7), eps),
-          "B4: one event is always fit by c = M/|sigma|")
-    results.append("B4 single event rejected as a test (always fittable): OK")
+          "B4: this positive event fits c = M/|sigma|")
+    results.append("B4 class API rejects singleton; positive event fits free c: OK")
 
     # --- B5: holdout discipline -- c fitted on e1 need not fit e2 ----------
     # fit c on the calibration event (2,1) -> c=2; the DISJOINT holdout (2,3) fails.

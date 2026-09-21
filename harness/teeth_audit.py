@@ -1,26 +1,24 @@
-"""teeth_audit.py -- mechanical non-vacuity gate for the ONTO-Sigma XV harness.
+"""teeth_audit.py -- mutation gate for the ONTO-Sigma XV harness.
 
-Every selftest() check in the harness must have TEETH: breaking the underlying
-computation must make some check RED. A check that passes regardless of the
-property it claims to test is a VACUUM (the XIV failure class the checker C7 and
-this audit exist to prevent).
+Each REGISTRY row names a target module, mutation, expected verdict, and failure
+signature. RED requires the registered exception type, source file, function and
+message prefix at the first uncaught target-selftest failure. Unrelated target failures
+return ERROR; setup failures abort the run. SURVIVE rows are positive
+controls for transformations preserving the tested invariants on these fixtures.
 
-Each REGISTRY row is (name, mutator, expected), where `expected` is "RED" (the
-mutation breaks a real computation and must be caught) or "SURVIVE" (the mutation
-PRESERVES the tested invariant and must NOT be caught -- included so the suite is
-not merely 'everything reds', which is itself a kind of vacuum).
+run() first executes all target selftests unmutated, then reloads dependencies
+and applies each mutation separately. selftest() and the CLI share this path.
+Classifier checks and their counter-mutants are reported separately from the
+80 registered mutations and the nine modules' 81 check groups. This is bounded
+mutation coverage, not a proof that every assertion or possible defect is tested.
 
-`run()` reimports the target module fresh, applies one mutation, runs its
-selftest(), and records RED (raised) vs SURVIVE (passed). The audit FAILS if any
-row's actual verdict differs from `expected` -- i.e. a genuine break went
-uncaught, OR a teeth-check was weakened so an expected-RED mutation now survives.
-
-Stdlib only, -O-safe. Scope: every harness module of the battery (graph_hodge,
-nestability, core_reduction, boundary_witness, bridge_falsifier, pilot_entrainment,
-tower_transport, funnel_channels, fano_channel) plus the corpus gate's own fixture teeth.
+Stdlib only, -O-safe; corpus_gate contributes its own synthetic-fixture checks.
 """
 
 import importlib
+import inspect
+from pathlib import Path
+from types import FunctionType
 
 
 def check(cond, msg="check failed"):
@@ -28,7 +26,143 @@ def check(cond, msg="check failed"):
         raise AssertionError(msg)
 
 
-def _run_one(module_name, patch):
+# Modules defining the check wrappers used by the mutation targets and controls.
+# Imported graph_hodge.check may legitimately have a different source from its caller.
+_CHECK_SOURCES = frozenset(Path(__file__).with_name(name).resolve() for name in (
+    "teeth_audit.py", "graph_hodge.py", "nestability.py", "bridge_falsifier.py",
+    "pilot_entrainment.py", "fano_channel.py"))
+
+
+def _failure_signature(exc):
+    # Unwrap known check sources only; a foreign function named check keeps its source.
+    frames = []
+    tb = exc.__traceback__
+    while tb is not None:
+        frames.append(tb.tb_frame.f_code)
+        tb = tb.tb_next
+    site = frames[-1]
+    if (len(frames) > 1 and site.co_name == "check"
+            and Path(site.co_filename).resolve() in _CHECK_SOURCES):
+        site = frames[-2]
+    return (type(exc), str(Path(site.co_filename).resolve()), site.co_name, str(exc))
+
+
+def _matches_failure(actual, expected):
+    if expected is None:
+        return False
+    kind, filename, function, prefix = expected
+    return (actual[0] is kind
+            and actual[1] == str(Path(__file__).with_name(filename).resolve())
+            and actual[2] == function
+            and actual[3].startswith(prefix))
+
+
+def _call_result(test, failure, matcher=None):
+    matcher = _matches_failure if matcher is None else matcher
+    try:
+        test()
+    except Exception as exc:
+        actual = _failure_signature(exc)
+        verdict = "RED" if matcher(actual, failure) else "ERROR"
+        detail = "%s at %s:%s: %s" % (actual[0].__name__, Path(actual[1]).name,
+                                      actual[2], actual[3])
+        return verdict, detail
+    return "SURVIVE", ""
+
+
+def _classifier_fixture(kind):
+    raise kind("fixture: declared failure")
+
+
+def _classifier_wrapper_fixture(foreign=False):
+    wrapper = check
+    if foreign:
+        code = check.__code__.replace(co_filename=str(Path(__file__).with_name("foreign_check.py")))
+        wrapper = FunctionType(code, globals())
+    wrapper(False, "fixture: declared failure")
+
+
+def _classifier_checks(classify):
+    sig = (AssertionError, "teeth_audit.py", "_classifier_fixture", "fixture:")
+    cases = [
+        ("A1 named assertion", lambda: _classifier_fixture(AssertionError), sig, "RED"),
+        ("A2 named rejection sentinel", lambda: _classifier_fixture(RuntimeError),
+         (RuntimeError, *sig[1:]), "RED"),
+        ("A3 unrelated exception", lambda: _classifier_fixture(NameError), sig, "ERROR"),
+        ("A4 foreign source file", lambda: _classifier_fixture(AssertionError),
+         (sig[0], "foreign.py", *sig[2:]), "ERROR"),
+        ("A5 foreign function", lambda: _classifier_fixture(AssertionError),
+         (*sig[:2], "foreign_function", sig[3]), "ERROR"),
+        ("A6 different named check", lambda: _classifier_fixture(AssertionError),
+         (*sig[:3], "other check:"), "ERROR"),
+        ("A7 positive control crashes", lambda: _classifier_fixture(AssertionError), None, "ERROR"),
+        ("A8 positive control passes", lambda: None, None, "SURVIVE"),
+        ("A9 known check wrapper", _classifier_wrapper_fixture,
+         (*sig[:2], "_classifier_wrapper_fixture", sig[3]), "RED"),
+        ("A10 foreign check wrapper", lambda: _classifier_wrapper_fixture(True),
+         (*sig[:2], "_classifier_wrapper_fixture", sig[3]), "ERROR"),
+    ]
+    for name, call, failure, want in cases:
+        got, detail = classify(call, failure)
+        check(got == want, "%s: expected %s, got %s (%s)" % (name, want, got, detail))
+    return [name for name, _, _, _ in cases]
+
+
+def classifier_selftest():
+    names = _classifier_checks(_call_result)
+    # Counter-mutants remove one matching condition, or wrongly reject valid work.
+    # Each must fail first at its own named check, including the positive controls.
+    def omit(index):
+        def match(actual, expected):
+            if expected is None:
+                return False
+            wanted = (expected[0], str(Path(__file__).with_name(expected[1]).resolve()),
+                      expected[2], expected[3])
+            return all((actual[i] == wanted[i] if i != 3 else actual[i].startswith(wanted[i]))
+                       for i in range(4) if i != index)
+        return match
+    mutants = [
+        ("A1 named assertion", lambda a, e: False),
+        ("A2 named rejection sentinel", lambda a, e: a[0] is not RuntimeError and _matches_failure(a, e)),
+        ("A3 unrelated exception", omit(0)),
+        ("A4 foreign source file", omit(1)),
+        ("A5 foreign function", omit(2)),
+        ("A6 different named check", omit(3)),
+        ("A7 positive control crashes", lambda a, e: e is None or _matches_failure(a, e)),
+    ]
+    classifiers = [(name, lambda call, sig, match=match: _call_result(call, sig, match))
+                   for name, match in mutants]
+    def reject_pass(call, sig):
+        got, detail = _call_result(call, sig)
+        return ("ERROR" if got == "SURVIVE" else got), detail
+    classifiers.append(("A8 positive control passes", reject_pass))
+    def with_sources(sources):
+        def classify(call, sig):
+            global _CHECK_SOURCES
+            original = _CHECK_SOURCES
+            _CHECK_SOURCES = sources
+            try:
+                return _call_result(call, sig)
+            finally:
+                _CHECK_SOURCES = original
+        return classify
+    classifiers.extend([
+        ("A9 known check wrapper", with_sources(frozenset())),
+        ("A10 foreign check wrapper", with_sources(
+            _CHECK_SOURCES | {Path(__file__).with_name("foreign_check.py").resolve()})),
+    ])
+    for name, classify in classifiers:
+        try:
+            _classifier_checks(classify)
+        except AssertionError as exc:
+            check(str(exc).startswith(name + ":"),
+                  "classifier counter-mutant failed at a foreign check: %s" % exc)
+        else:
+            raise AssertionError("classifier counter-mutant survived: " + name)
+    return "classifier: %d checks and %d counter-mutants PASS (separate from model checks)" % (len(names), len(classifiers))
+
+
+def _run_one(module_name, patch, failure=None):
     # Isolation: reload the shared dependencies FIRST (wipes any mutation a prior row
     # left on them), THEN reload the target so its `from <dep> import ...` names
     # re-bind to the fresh objects. The order is load-bearing. graph_hodge is imported
@@ -42,13 +176,7 @@ def _run_one(module_name, patch):
     if module_name != "graph_hodge":
         importlib.reload(mod)
     patch(mod)
-    try:
-        mod.selftest()
-    except AssertionError as e:
-        return ("RED", str(e)[:70])
-    except Exception as e:  # any raise = the break was caught
-        return ("RED", "%s: %s" % (type(e).__name__, str(e)[:56]))
-    return ("SURVIVE", "")
+    return _call_result(mod.selftest, failure)
 
 
 # ---- graph_hodge mutators ----------------------------------------------
@@ -99,14 +227,14 @@ def _gh_rank_ignores_dependence(m):
     m.rank_of_cycles = lambda graph, chains: len(chains)
 
 def _gh_harmonic_ignores_weights(m):
-    # drop the measure datum (always counting measure). RED via the weighted P13 case:
-    # the unweighted harmonic (2,2,2) fails the weighted-divergence check for w=(1,1,4).
+    # Drop the measure datum (always counting measure). P13w first rejects the
+    # unweighted harmonic (2,2,2) against the expected weighted representative.
     orig = m.harmonic_representative
     m.harmonic_representative = lambda graph, omega, weights=None: orig(graph, omega, None)
 
 def _gh_harmonic_skip_projection(m):
-    # skip the projection: return the input unchanged. RED via P13 (div != 0 on a
-    # non-harmonic input / no strict L2 decrease).
+    # Skip the projection: return the input unchanged. P13 first rejects its values
+    # against the constant harmonic representative with period/3 = 2.
     m.harmonic_representative = lambda graph, omega, weights=None: {
         i: m.Fraction(omega.get(i, m.Fraction(0))) for i in range(len(graph.E))}
 
@@ -155,7 +283,7 @@ def _bw_identity_removed(m):
     # Drop the final "sigma == transported witness period" assertion. This must
     # SURVIVE: Proposition 3.7 makes the identity a CONSEQUENCE of H-a + H-b + Lemma 3.6,
     # so on hypothesis-satisfying inputs it holds automatically -- the assertion is a
-    # consistency belt, not independent teeth. (Its passing is evidence the theorem holds.)
+    # consistency belt, not independent teeth. It checks these fixtures, not a theorem proof.
     # NOTE: the gamma_i guard is KEPT -- this mutator removes ONLY the identity assert.
     def sig(M, U, rho_vmap, rho_emap, Gamma, gamma_i, eta, omega_tilde):
         U.check_graph_map(M, rho_vmap, rho_emap)
@@ -240,6 +368,16 @@ def _nest_drift_band_ignored(m):
         return all(_F(x) <= _F(eps) * _F(C_S) for x in up_inc)
     m.in_drift_class = bad
 
+def _nest_upper_drift_band_ignored(m):
+    # Keep malformed-input checks but drop the UPPER membership band. The late
+    # violation in N11 is outside the crossing prefix, so its own check fails first.
+    from fractions import Fraction as _F
+    original = m.in_drift_class
+    def bad(low_inc, up_inc, a, eps, C_i, C_S):
+        original(low_inc, up_inc, a, eps, C_i, C_S)
+        return all(_F(x) >= _F(a) * _F(C_i) for x in low_inc)
+    m.in_drift_class = bad
+
 def _nest_windows_permuted(m):
     # consistent reversal of BOTH window lists: membership and the horizon bound
     # are order-invariant on the fixtures (telescoping sums; the N10 steeper
@@ -260,8 +398,8 @@ def _tw_derived_as_identity(m):
 
 def _tw_carrier_map_noop(m):
     # carrier-coherence check bypassed: identity carrier data regardless of phi_l.
-    # RED via W3/W7: the collapse never reaches the carrier; the chord case no
-    # longer raises.
+    # First rejection: W3 reaches Graph.check_graph_map, whose vertex-image check
+    # rejects these unchanged vertices because they do not belong to the target.
     m.induced_carrier_map = lambda M, Mp, phi_l: (
         {v: v for v in M.V}, {i: [(i, 1)] for i in range(len(M.E))})
 
@@ -283,8 +421,8 @@ def _tw_reversed_iteration(m):
 
 # ---- pilot_entrainment mutators (OP 7.6 demonstrator) ------------------
 def _pilot_effort_zeroed(m):
-    # dynamics-side measurement pinned to zero. RED via N5: the sealed constant
-    # degenerates to 0 and the sealed-c scoring rejects it.
+    # Dynamics-side measurement pinned to zero. N2 must reject nonpositive effort
+    # before its relative convergence comparison divides by that reading.
     m.hold_station_work = lambda u, n_steps=None: 0.0
 
 def _pilot_sigma_zeroed(m):
@@ -312,7 +450,7 @@ def _bf_drop_zerospin(m):
         return (lo, hi)
     m.feasible_c_interval = bad
 
-def _bf_interval_union(m):
+def _bf_interval_hull(m):
     def bad(events, eps):
         lo = None; hi = None
         for e in events:
@@ -321,8 +459,8 @@ def _bf_interval_union(m):
                 if M > m.Fraction(eps): return None
                 continue
             c_lo = (M - m.Fraction(eps)) / s; c_hi = (M + m.Fraction(eps)) / s
-            lo = c_lo if lo is None else min(lo, c_lo)   # UNION (min of lo) not intersection (max)
-            hi = c_hi if hi is None else max(hi, c_hi)   # UNION (max of hi) not intersection (min)
+            lo = c_lo if lo is None else min(lo, c_lo)   # interval hull: minimum lower bound, not intersection maximum
+            hi = c_hi if hi is None else max(hi, c_hi)   # interval hull: maximum upper bound, not intersection minimum
         if hi is None or lo > hi or hi <= 0:
             return None
         return (lo, hi)
@@ -357,8 +495,8 @@ def _bf_lattice_floor_dropped(m):
     m.quantised_consistent = bad
 
 def _gh_floors_zeroed(m):
-    # zero out the derived floors. RED via P15: the attainment checks (concentration
-    # == l1 floor, harmonic == L2 floor) fail against a zeroed floor.
+    # Zero out the derived floors. P15 first rejects the floor values against
+    # the C4 reference values 6 and 9, before the attainment checks.
     m.entrainment_floors = lambda sigma, cycle, weights=None: (m.Fraction(0), m.Fraction(0))
 
 def _gh_floor_divides_by_multiplicity(m):
@@ -403,8 +541,8 @@ def _bf_2ch_positivity_dropped(m):
                 or (a, b) == (m.Fraction(0), m.Fraction(-1)))]
 
 def _bf_2ch_bands_onesided(m):
-    # each event's LOWER band edge dropped (only M <= M_j + eps kept; the two
-    # quadrant rows are kept): the incompatible B11 set wrongly becomes feasible. RED.
+    # Drop each event's LOWER band edge (keep M <= M_j + eps and the quadrant).
+    # B11 first rejects the returned witness against the full two-sided event bands.
     orig = m._two_channel_constraints
     POS = ((m.Fraction(-1), m.Fraction(0)), (m.Fraction(0), m.Fraction(-1)))
     m._two_channel_constraints = lambda ev3, eps: [
@@ -482,71 +620,323 @@ def _fa_labels_permuted(m):
     m.mutual_information = lambda prior, P: orig_mi(*perm(prior, P))
 
 
+# ---- norm, edge-lift and quadrature controls --------------------------
+def _gh_norm_allow_zero(m):
+    orig=m.cycle_norm
+    def bad(omega, cycle, weights=None):
+        if weights is not None:
+            weights={e:(1 if v == 0 else v) for e,v in weights.items()}
+        return orig(omega,cycle,weights)
+    m.cycle_norm=bad
+
+
+def _gh_norm_allow_negative(m):
+    orig=m.cycle_norm
+    m.cycle_norm=lambda omega,cycle,weights=None: orig(omega,cycle,None if weights is None else {e:abs(v) for e,v in weights.items()})
+
+
+def _gh_norm_fill_missing(m):
+    orig=m.cycle_norm
+    def bad(omega,cycle,weights=None):
+        if weights is not None: weights={**{e:1 for e,c in cycle.items() if c},**weights}
+        return orig(omega,cycle,weights)
+    m.cycle_norm=bad
+
+
+def _gh_norm_skip_zero_field_admission(m):
+    orig=m.cycle_norm
+    m.cycle_norm=lambda omega,cycle,weights=None: m.Fraction(0) if not omega else orig(omega,cycle,weights)
+
+
+def _gh_norm_reject_subunit(m):
+    orig=m.cycle_norm
+    def bad(omega,cycle,weights=None):
+        if weights is not None and any(0 < weights[e] < 1 for e,c in cycle.items() if c and e in weights):
+            raise AssertionError('subunit weights rejected')
+        return orig(omega,cycle,weights)
+    m.cycle_norm=bad
+
+
+def _gh_norm_reject_zero_coeff(m):
+    orig=m.cycle_norm
+    def bad(omega,cycle,weights=None):
+        if any(c == 0 for c in cycle.values()): raise AssertionError('zero coefficients rejected')
+        return orig(omega,cycle,weights)
+    m.cycle_norm=bad
+
+
+def _gh_norm_read_zero_coeff(m):
+    orig=m.cycle_norm
+    m.cycle_norm=lambda omega,cycle,weights=None: orig(omega,cycle,weights)+sum(abs(omega.get(e,0)) for e,c in cycle.items() if c == 0)
+
+
+def _gh_norm_signed_stored_sum(m):
+    orig=m.cycle_norm
+    m.cycle_norm=lambda omega,cycle,weights=None: abs(sum(omega.get(e,0)*abs(c) for e,c in cycle.items())) if weights is None and any(c < 0 for c in cycle.values()) else orig(omega,cycle,weights)
+
+
+def _gh_norm_signed_period(m):
+    orig=m.cycle_norm
+    m.cycle_norm=lambda omega,cycle,weights=None: abs(m.period(omega,cycle)) if weights is None and any(c < 0 for c in cycle.values()) else orig(omega,cycle,weights)
+
+
+def _gh_norm_drop_reversed_multiplicity(m):
+    orig=m.cycle_norm
+    def bad(omega,cycle,weights=None):
+        if weights is None and any(c < -1 for c in cycle.values()):
+            cycle={e:1 if c>0 else -1 if c<0 else 0 for e,c in cycle.items()}
+        return orig(omega,cycle,weights)
+    m.cycle_norm=bad
+
+
+def _gh_norm_empty_signed_nonzero(m):
+    orig=m.cycle_norm
+    m.cycle_norm=lambda omega,cycle,weights=None: m.Fraction(1) if not omega and any(c<0 for c in cycle.values()) else orig(omega,cycle,weights)
+
+
+def _gh_norm_wrong_weight_reason(m):
+    orig=m.cycle_norm
+    def bad(omega,cycle,weights=None):
+        try: return orig(omega,cycle,weights)
+        except AssertionError as exc:
+            if str(exc).startswith('cycle_norm: weights must'):
+                raise AssertionError('unrelated declaration failure') from exc
+            raise
+    m.cycle_norm=bad
+
+
+def _gh_norm_reordered(m):
+    orig=m.cycle_norm
+    m.cycle_norm=lambda omega,cycle,weights=None: orig(omega,dict(reversed(list(cycle.items()))),weights)
+
+
+def pilot_norm_as_net(m):
+    original = m.field_readings
+    def bad(u, R=None, n=None):
+        sigma, _, energy = original(u, R, n)
+        return sigma, abs(sigma), energy
+    m.field_readings = bad
+
+
+def pilot_refined_quadrature(m):
+    original = m.field_readings
+    def refined(u, R=None, n=None):
+        return original(u, R, 2 * (m.PARAMS["N_SEG"] if n is None else n))
+    m.field_readings = refined
+
+
+def tower_candidates(m, shape):
+    # Corrupt the candidate DATA before the intact ambiguity guard.
+    conditions = {
+        "parallel-direct": "ia != ib and len(candidates) > 1 and all(sign == 1 for _, sign in candidates)",
+        "parallel-reverse": "ia != ib and len(candidates) > 1 and all(sign == -1 for _, sign in candidates)",
+        "opposite-orientations": "{sign for _, sign in candidates} == {-1, 1}",
+        "parallel-loops": "ia == ib and len(candidates) > 1",
+    }
+    source = inspect.getsource(m.induced_carrier_map)
+    anchor = "        check(len(candidates) <= 1,"
+    if source.count(anchor) != 1:
+        raise RuntimeError("tower candidate-mutation anchor must be unique")
+    source = source.replace(anchor, "        if " + conditions[shape] + ":\n            candidates = candidates[:1]\n" + anchor)
+    exec(compile(source, m.__file__, "exec"), m.__dict__)
+
+
+def tower_overrefusal(m, shape):
+    original = m.induced_carrier_map
+    def bad(M, Mp, phi):
+        # Only reject the corresponding valid single-source-edge class. This
+        # leaves the earlier multi-edge fixtures to test the new control itself.
+        if len(M.E) == 1:
+            a, b = (phi[v] for v in M.E[0])
+            direct = [(j, 1) for j, e in enumerate(Mp.E) if e == (a, b)]
+            reverse = [(j, -1) for j, e in enumerate(Mp.E) if e == (b, a)] if a != b else []
+            hit = {
+                "direct": a != b and len(Mp.E) == 1 and len(direct) == 1,
+                "reverse": a != b and len(Mp.E) == 1 and len(reverse) == 1,
+                "loop": a == b and len(Mp.E) == 1 and len(direct) == 1,
+                "collapse": a == b and not Mp.E,
+                "unrelated-parallels": len(direct + reverse) == 1 and len(set(Mp.E)) < len(Mp.E),
+            }[shape]
+            if hit:
+                raise AssertionError("carrier-coherence ambiguous: overbroad refusal")
+        return original(M, Mp, phi)
+    m.induced_carrier_map = bad
+
+
+
 REGISTRY = [
-    # (module, name, mutator, expected)
-    ("graph_hodge", "components->1",                    _gh_components,           "RED"),
-    ("graph_hodge", "pushforward collapse (lose m)",    _gh_pushforward_collapse, "RED"),
-    ("graph_hodge", "period->0",                        _gh_period_zero,          "RED"),
-    ("graph_hodge", "period->abs(cycle coeff)",         _gh_period_abs,           "RED"),
-    ("graph_hodge", "fundamental_cycles->[]",           _gh_fundcycles_empty,     "RED"),
-    ("graph_hodge", "pullback drop sign",               _gh_pullback_drop_sign,   "RED"),
-    ("graph_hodge", "_tree_path flip sign",             _gh_treepath_flip,        "RED"),
-    ("graph_hodge", "check_graph_map -> no-op",         _gh_cgm_noop,             "RED"),
-    ("graph_hodge", "cycle_class_coeffs -> no reconstruct", _gh_ccc_norecon,      "RED"),
-    ("graph_hodge", "rank ignores dependence",          _gh_rank_ignores_dependence, "RED"),
-    ("graph_hodge", "harmonic skips projection",        _gh_harmonic_skip_projection, "RED"),
-    ("graph_hodge", "harmonic ignores weights",         _gh_harmonic_ignores_weights, "RED"),
-    ("graph_hodge", "norm collapsed into period",       _gh_norm_as_period,       "RED"),
-    ("graph_hodge", "entrainment floors zeroed",        _gh_floors_zeroed,        "RED"),
-    ("graph_hodge", "norm floor divides by |z|",        _gh_floor_divides_by_multiplicity, "RED"),
-    ("graph_hodge", "coboundary sign flip (-df)",       _gh_coboundary_flip,      "SURVIVE"),
-    ("boundary_witness", "check_H_a -> no-op",              _bw_H_a_noop,             "RED"),
-    ("boundary_witness", "check_H_b -> no-op",              _bw_H_b_noop,             "RED"),
-    ("boundary_witness", "cohomologous -> always True",     _bw_cohomologous_true,    "RED"),
-    ("boundary_witness", "is_noncontractible -> always True", _bw_noncontractible_true, "RED"),
-    ("boundary_witness", "H-b -> strict pointwise equality", _bw_strict_H_b,           "RED"),
-    ("boundary_witness", "gamma_i guard removed",            _bw_gamma_guard_removed,  "RED"),
-    ("boundary_witness", "Prop-3.7 identity check removed",  _bw_identity_removed,     "SURVIVE"),
-    ("core_reduction", "transport always-survives",         _cr_survives_always,      "RED"),
-    ("core_reduction", "h1-trivial-flag always False",      _cr_h1flag_false,         "RED"),
-    ("core_reduction", "retention pinned to 1",             _cr_retention_always_full,"RED"),
-    ("core_reduction", "cycle-validity check removed",      _cr_cyclecheck_removed,   "RED"),
-    ("core_reduction", "witness-bearing precond removed",   _cr_precond_removed,      "RED"),
-    ("nestability", "min-burden -> max-burden",             _nest_min_to_max,         "RED"),
-    ("nestability", "is_nestable -> always True",           _nest_isnestable_true,    "RED"),
-    ("nestability", "admissible-edges reversed",            _nest_edges_reversed,     "SURVIVE"),
-    ("nestability", "drift lower band ignored",             _nest_drift_band_ignored, "RED"),
-    ("nestability", "drift windows consistently reversed",  _nest_windows_permuted,   "SURVIVE"),
-    ("bridge_falsifier", "zero-spin control dropped",       _bf_drop_zerospin,        "RED"),
-    ("bridge_falsifier", "c-interval union not intersect",  _bf_interval_union,       "RED"),
-    ("bridge_falsifier", "multi-event (>=2) guard dropped", _bf_drop_multievent_guard,"RED"),
-    ("bridge_falsifier", "unbounded treated as falsified",  _bf_unbounded_as_falsified,"RED"),
-    ("bridge_falsifier", "eps >= 0 guard removed",          _bf_eps_guard_removed,    "RED"),
-    ("bridge_falsifier", "lattice floor (k>=1) dropped",    _bf_lattice_floor_dropped,"RED"),
-    ("bridge_falsifier", "derived-floor gate -> no-op",     _bf_floor_gate_noop,      "RED"),
-    ("bridge_falsifier", "events reordered",                _bf_events_reordered,     "SURVIVE"),
-    ("bridge_falsifier", "2ch quadrant constraints dropped", _bf_2ch_positivity_dropped, "RED"),
-    ("bridge_falsifier", "2ch lower band edges dropped",    _bf_2ch_bands_onesided,   "RED"),
-    ("bridge_falsifier", "2ch constraint order reversed",   _bf_2ch_constraints_permuted, "SURVIVE"),
-    ("pilot_entrainment", "dynamics effort pinned to 0",    _pilot_effort_zeroed,     "RED"),
-    ("pilot_entrainment", "field circulation pinned to 0",  _pilot_sigma_zeroed,      "RED"),
-    ("tower_transport", "derived restriction -> identity",  _tw_derived_as_identity,  "RED"),
-    ("tower_transport", "carrier map -> unchecked no-op",   _tw_carrier_map_noop,     "RED"),
-    ("tower_transport", "derived map built in reverse order", _tw_reversed_iteration, "SURVIVE"),
-    ("funnel_channels", "declared face dropped from complex", _fc_face_dropped,      "RED"),
-    ("funnel_channels", "tariff flattened across substrates", _fc_tariff_flattened,  "RED"),
-    ("funnel_channels", "death witness zeroed (precondition)", _fc_death_witness_zeroed, "RED"),
-    ("funnel_channels", "radial spokes consistently reoriented", _fc_spokes_reoriented, "SURVIVE"),
-    ("fano_channel", "floor log-2 slack dropped",           _fa_log2_slack_dropped,   "RED"),
-    ("fano_channel", "source labels consistently permuted", _fa_labels_permuted,      "SURVIVE"),
+    # (module, name, mutator, expected, failure signature or None)
+    ('graph_hodge', 'components->1', _gh_components, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'two triangles: comp=2, b1=2')),
+    ('graph_hodge', 'pushforward collapse (lose m)', _gh_pushforward_collapse, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'Lemma 3.6 adjunction <phi^* a,z> = <a,phi_* z> must hold:')),
+    ('graph_hodge', 'period->0', _gh_period_zero, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'period self-test must be non-vacuous')),
+    ('graph_hodge', 'period->abs(cycle coeff)', _gh_period_abs, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'reversed-edge pullback must carry the -1 sign:')),
+    ('graph_hodge', 'fundamental_cycles->[]', _gh_fundcycles_empty, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'period self-test must be non-vacuous')),
+    ('graph_hodge', 'pullback drop sign', _gh_pullback_drop_sign, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'reversed-edge pullback must carry the -1 sign:')),
+    ('graph_hodge', '_tree_path flip sign', _gh_treepath_flip, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'coboundary must have zero period around every cycle')),
+    ('graph_hodge', 'check_graph_map -> no-op', _gh_cgm_noop, 'RED',
+     (RuntimeError, 'graph_hodge.py', 'selftest', 'check_graph_map should have rejected an inconsistent emap')),
+    ('graph_hodge', 'cycle_class_coeffs -> no reconstruct', _gh_ccc_norecon, 'RED',
+     (RuntimeError, 'graph_hodge.py', 'selftest', 'cycle_class_coeffs should have rejected a non-cycle')),
+    ('graph_hodge', 'rank ignores dependence', _gh_rank_ignores_dependence, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P14: multiples of one petal have rank 1')),
+    ('graph_hodge', 'harmonic skips projection', _gh_harmonic_skip_projection, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P13: C_3 harmonic must be constant period/3 = 2, got')),
+    ('graph_hodge', 'harmonic ignores weights', _gh_harmonic_ignores_weights, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P13w: weighted harmonic must be (8/3, 8/3, 2/3), got')),
+    ('graph_hodge', 'norm collapsed into period', _gh_norm_as_period, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P11: norm must be gauge-sensitive')),
+    ('graph_hodge', 'entrainment floors zeroed', _gh_floors_zeroed, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P15: C4 floors must be |sigma| = 6 and sigma^2/4 = 9')),
+    ('graph_hodge', 'norm floor divides by |z|', _gh_floor_divides_by_multiplicity, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P15: doubled-cycle floors must be (min w)*|sigma| = 6')),
+    ('graph_hodge', 'coboundary sign flip (-df)', _gh_coboundary_flip, 'SURVIVE',
+     None),
+    ('boundary_witness', 'check_H_a -> no-op', _bw_H_a_noop, 'RED',
+     (AssertionError, 'boundary_witness.py', 'selftest', 'Q2 must fail at H-a, got:')),
+    ('boundary_witness', 'check_H_b -> no-op', _bw_H_b_noop, 'RED',
+     (AssertionError, 'boundary_witness.py', 'selftest', 'Q3 must fail at H-b, got:')),
+    ('boundary_witness', 'cohomologous -> always True', _bw_cohomologous_true, 'RED',
+     (AssertionError, 'boundary_witness.py', 'selftest', 'Q3 must fail at H-b, got:')),
+    ('boundary_witness', 'is_noncontractible -> always True', _bw_noncontractible_true, 'RED',
+     (AssertionError, 'boundary_witness.py', 'selftest', 'Q4a: tree envelope must be rejected')),
+    ('boundary_witness', 'H-b -> strict pointwise equality', _bw_strict_H_b, 'RED',
+     (AssertionError, 'teeth_audit.py', 'strict', 'H-b fails: strict equality')),
+    ('boundary_witness', 'gamma_i guard removed', _bw_gamma_guard_removed, 'RED',
+     (RuntimeError, 'boundary_witness.py', 'selftest', 'zero gamma_i with collapsing rho must be rejected')),
+    ('boundary_witness', 'Prop-3.7 identity check removed', _bw_identity_removed, 'SURVIVE',
+     None),
+    ('core_reduction', 'transport always-survives', _cr_survives_always, 'RED',
+     (AssertionError, 'core_reduction.py', 'selftest', 'T2: contractible core must annihilate, got')),
+    ('core_reduction', 'h1-trivial-flag always False', _cr_h1flag_false, 'RED',
+     (AssertionError, 'core_reduction.py', 'selftest', 'T2: tree target must be flagged H^1-trivial')),
+    ('core_reduction', 'retention pinned to 1', _cr_retention_always_full, 'RED',
+     (AssertionError, 'core_reduction.py', 'selftest', 'T9: ANNIHILATING retention must be 0, got')),
+    ('core_reduction', 'cycle-validity check removed', _cr_cyclecheck_removed, 'RED',
+     (RuntimeError, 'core_reduction.py', 'selftest', 'non-cycle recurrence must be rejected (cycle-validity)')),
+    ('core_reduction', 'witness-bearing precond removed', _cr_precond_removed, 'RED',
+     (RuntimeError, 'core_reduction.py', 'selftest', 'non-witness-bearing recurrence must be rejected (witness precond)')),
+    ('nestability', 'min-burden -> max-burden', _nest_min_to_max, 'RED',
+     (AssertionError, 'nestability.py', 'selftest', 'N9 setup: mu*C = 5 - 1 = 4')),
+    ('nestability', 'is_nestable -> always True', _nest_isnestable_true, 'RED',
+     (AssertionError, 'nestability.py', 'selftest', 'N1: sealed core must be NOT nestable')),
+    ('nestability', 'admissible-edges reversed', _nest_edges_reversed, 'SURVIVE',
+     None),
+    ('nestability', 'drift lower band ignored', _nest_drift_band_ignored, 'RED',
+     (AssertionError, 'nestability.py', 'selftest', 'N11: one lower window below a*C_i leaves the class')),
+    ('nestability', 'drift upper band ignored', _nest_upper_drift_band_ignored, 'RED',
+     (AssertionError, 'nestability.py', 'selftest', 'N11: an upper window above eps*C_S leaves the class even after crossing')),
+    ('nestability', 'drift windows consistently reversed', _nest_windows_permuted, 'SURVIVE',
+     None),
+    ('bridge_falsifier', 'zero-spin control dropped', _bf_drop_zerospin, 'RED',
+     (AssertionError, 'bridge_falsifier.py', 'selftest', 'B3: |sigma|=0 & M>0 must falsify')),
+    ('bridge_falsifier', 'c-interval hull not intersection', _bf_interval_hull, 'RED',
+     (AssertionError, 'bridge_falsifier.py', 'selftest', 'B2: no common c -> must be FALSIFIED')),
+    ('bridge_falsifier', 'multi-event (>=2) guard dropped', _bf_drop_multievent_guard, 'RED',
+     (RuntimeError, 'bridge_falsifier.py', 'selftest', 'class falsifier API must reject a single event')),
+    ('bridge_falsifier', 'unbounded treated as falsified', _bf_unbounded_as_falsified, 'RED',
+     (AssertionError, 'bridge_falsifier.py', 'selftest', 'B7: all-zero-sigma within tolerance must NOT be falsified')),
+    ('bridge_falsifier', 'eps >= 0 guard removed', _bf_eps_guard_removed, 'RED',
+     (RuntimeError, 'bridge_falsifier.py', 'selftest', 'negative eps must be rejected')),
+    ('bridge_falsifier', 'lattice floor (k>=1) dropped', _bf_lattice_floor_dropped, 'RED',
+     (AssertionError, 'bridge_falsifier.py', 'selftest', 'B9: a NEAR-ZERO cost')),
+    ('bridge_falsifier', 'derived-floor gate -> no-op', _bf_floor_gate_noop, 'RED',
+     (AssertionError, 'bridge_falsifier.py', 'selftest', 'B10: a norm reading BELOW c1*|sigma|')),
+    ('bridge_falsifier', 'events reordered', _bf_events_reordered, 'SURVIVE',
+     None),
+    ('bridge_falsifier', '2ch quadrant constraints dropped', _bf_2ch_positivity_dropped, 'RED',
+     (AssertionError, 'bridge_falsifier.py', 'selftest', 'B12: a negative exact solve at small eps must falsify THROUGH POSITIVITY')),
+    ('bridge_falsifier', '2ch lower band edges dropped', _bf_2ch_bands_onesided, 'RED',
+     (AssertionError, 'bridge_falsifier.py', 'selftest', 'B11: the returned witness must fit every event')),
+    ('bridge_falsifier', '2ch constraint order reversed', _bf_2ch_constraints_permuted, 'SURVIVE',
+     None),
+    ('pilot_entrainment', 'dynamics effort pinned to 0', _pilot_effort_zeroed, 'RED',
+     (AssertionError, 'pilot_entrainment.py', 'selftest', 'N2: effort readings must be finite and strictly positive')),
+    ('pilot_entrainment', 'field circulation pinned to 0', _pilot_sigma_zeroed, 'RED',
+     (AssertionError, 'pilot_entrainment.py', 'selftest', 'N3: the uniform field must ATTAIN the energy floor')),
+    ('tower_transport', 'derived restriction -> identity', _tw_derived_as_identity, 'RED',
+     (RuntimeError, 'tower_transport.py', 'selftest', 'W1: a non-image-preserving map must be rejected')),
+    ('tower_transport', 'carrier map -> unchecked no-op', _tw_carrier_map_noop, 'RED',
+     (AssertionError, 'graph_hodge.py', 'check_graph_map', "graph map: vmap image of 'u0' is 'u0', not a vertex of the target")),
+    ('tower_transport', 'derived map built in reverse order', _tw_reversed_iteration, 'SURVIVE',
+     None),
+    ('funnel_channels', 'declared face dropped from complex', _fc_face_dropped, 'RED',
+     (AssertionError, 'funnel_channels.py', 'selftest', 'W1: discrete Stokes identity broken on solid cochain')),
+    ('funnel_channels', 'tariff flattened across substrates', _fc_tariff_flattened, 'RED',
+     (AssertionError, 'funnel_channels.py', 'selftest', 'W2: pooling three substrates into one class must be REJECTED')),
+    ('funnel_channels', 'death witness zeroed (precondition)', _fc_death_witness_zeroed, 'RED',
+     (AssertionError, 'funnel_channels.py', 'selftest', 'W3: pre-carrier must be b1=1 with a live period')),
+    ('funnel_channels', 'radial spokes consistently reoriented', _fc_spokes_reoriented, 'SURVIVE',
+     None),
+    ('fano_channel', 'floor log-2 slack dropped', _fa_log2_slack_dropped, 'RED',
+     (AssertionError, 'fano_channel.py', 'selftest', 'FA2: the exact MAP error must sit on or above the floor')),
+    ('fano_channel', 'source labels consistently permuted', _fa_labels_permuted, 'SURVIVE',
+     None),
+    ('graph_hodge', 'wrong weight reason', _gh_norm_wrong_weight_reason, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P11w: zero weight must have its named rejection')),
+    ('graph_hodge', 'allow zero', _gh_norm_allow_zero, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P11w: zero weight must be rejected')),
+    ('graph_hodge', 'allow negative', _gh_norm_allow_negative, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P11w: negative weight must be rejected')),
+    ('graph_hodge', 'fill missing', _gh_norm_fill_missing, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P11w: missing weight must be rejected')),
+    ('graph_hodge', 'skip zero field admission', _gh_norm_skip_zero_field_admission, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P11w: zero weight must be rejected')),
+    ('graph_hodge', 'reject subunit', _gh_norm_reject_subunit, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P11w: positive weights on active support must be accepted')),
+    ('graph_hodge', 'reject zero coeff', _gh_norm_reject_zero_coeff, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P11w: positive weights on active support must be accepted')),
+    ('graph_hodge', 'read zero coeff', _gh_norm_read_zero_coeff, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P11w: weighted norm reads only the active cycle support')),
+    ('graph_hodge', 'signed stored sum', _gh_norm_signed_stored_sum, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P12s: same-sign oriented contributions attain equality')),
+    ('graph_hodge', 'signed period', _gh_norm_signed_period, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P12s: mixed oriented contributions give strict inequality')),
+    ('graph_hodge', 'drop reversed multiplicity', _gh_norm_drop_reversed_multiplicity, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P12s: equality iff nonzero oriented contributions share one sign (w=1)')),
+    ('graph_hodge', 'empty signed nonzero', _gh_norm_empty_signed_nonzero, 'RED',
+     (AssertionError, 'graph_hodge.py', 'selftest', 'P12s: equality iff nonzero oriented contributions share one sign (w=1)')),
+    ('graph_hodge', 'cycle terms reordered', _gh_norm_reordered, 'SURVIVE', None),
+    ('pilot_entrainment', 'norm incorrectly replaced by absolute net', pilot_norm_as_net, 'RED',
+     (AssertionError, 'pilot_entrainment.py', 'selftest', 'N6: gradient norm must equal 12*R')),
+    ('pilot_entrainment', 'quadrature consistently refined', pilot_refined_quadrature, 'SURVIVE', None),
+    ('tower_transport', 'parallel-direct edge candidates shortened', lambda m: tower_candidates(m, 'parallel-direct'), 'RED',
+     (AssertionError, 'tower_transport.py', 'selftest', 'W7: ambiguous parallel-direct lift must be refused explicitly')),
+    ('tower_transport', 'parallel-reverse edge candidates shortened', lambda m: tower_candidates(m, 'parallel-reverse'), 'RED',
+     (AssertionError, 'tower_transport.py', 'selftest', 'W7: ambiguous parallel-reverse lift must be refused explicitly')),
+    ('tower_transport', 'opposite-orientations edge candidates shortened', lambda m: tower_candidates(m, 'opposite-orientations'), 'RED',
+     (AssertionError, 'tower_transport.py', 'selftest', 'W7: ambiguous opposite-orientations lift must be refused explicitly')),
+    ('tower_transport', 'parallel-loops edge candidates shortened', lambda m: tower_candidates(m, 'parallel-loops'), 'RED',
+     (AssertionError, 'tower_transport.py', 'selftest', 'W7: ambiguous parallel-loops lift must be refused explicitly')),
+    ('tower_transport', 'overrefusal on unique direct', lambda m: tower_overrefusal(m, 'direct'), 'RED',
+     (AssertionError, 'tower_transport.py', 'selftest', 'W7: unique direct lift must keep its declared edge data')),
+    ('tower_transport', 'overrefusal on unique reverse', lambda m: tower_overrefusal(m, 'reverse'), 'RED',
+     (AssertionError, 'tower_transport.py', 'selftest', 'W7: unique reverse lift must keep its declared edge data')),
+    ('tower_transport', 'overrefusal on unique loop', lambda m: tower_overrefusal(m, 'loop'), 'RED',
+     (AssertionError, 'tower_transport.py', 'selftest', 'W7: unique loop lift must keep its declared edge data')),
+    ('tower_transport', 'overrefusal on unique collapse', lambda m: tower_overrefusal(m, 'collapse'), 'RED',
+     (AssertionError, 'tower_transport.py', 'selftest', 'W7: unique collapse lift must keep its declared edge data')),
+    ('tower_transport', 'overrefusal on unique unrelated-parallels', lambda m: tower_overrefusal(m, 'unrelated-parallels'), 'RED',
+     (AssertionError, 'tower_transport.py', 'selftest', 'W7: unique unrelated-parallels lift must keep its declared edge data')),
 ]
 
 
 def run(verbose=True):
-    """Run the audit. Returns list of (module, name, expected, actual, ok)."""
+    """Run clean baselines, then return (module, name, expected, actual, ok) rows."""
+    for module in dict.fromkeys(row[0] for row in REGISTRY):
+        actual, detail = _run_one(module, lambda mod: None)
+        check(actual == "SURVIVE", "baseline FAILED for %s: %s" % (module, detail))
+    if verbose:
+        print("baseline: all target selftests passed unmutated")
     rows = []
-    for module, name, mut, expected in REGISTRY:
-        actual, detail = _run_one(module, mut)
+    for module, name, mut, expected, failure in REGISTRY:
+        actual, detail = _run_one(module, mut, failure)
         ok = (actual == expected)
         rows.append((module, name, expected, actual, ok))
         if verbose:
@@ -556,36 +946,22 @@ def run(verbose=True):
     return rows
 
 
-def selftest():
-    # baseline: every target module's own selftest must pass unmutated
-    for mod_name in ("graph_hodge", "boundary_witness", "core_reduction",
-                     "nestability", "bridge_falsifier", "pilot_entrainment",
-                     "tower_transport", "funnel_channels", "fano_channel"):
-        importlib.reload(importlib.import_module("graph_hodge"))
-        mod = importlib.import_module(mod_name)
-        if mod_name != "graph_hodge":
-            importlib.reload(mod)
-        mod.selftest()
-    rows = run(verbose=False)
+def selftest(verbose=False):
+    classification = classifier_selftest()
+    rows = run(verbose=verbose)
     bad = [(mo, n, e, a) for (mo, n, e, a, ok) in rows if not ok]
     check(not bad, "teeth_audit: %d mutation(s) deviated from expected: %r" % (len(bad), bad))
-    # corpus_gate carries its own synthetic-fixture teeth: fold them into the ONE gate
-    # so `python teeth_audit.py` is the single mutation entry point for the bundle.
+    # The corpus gate contributes its own synthetic-fixture mutation checks.
     import corpus_gate
     check(corpus_gate.run_teeth(verbose=False), "corpus_gate teeth FAILED")
     reds = sum(1 for r in rows if r[3] == "RED")
     survives = sum(1 for r in rows if r[3] == "SURVIVE")
-    return ["teeth_audit: %d rows, %d RED (teeth) + %d SURVIVE (invariant-preserving), "
+    return [classification,
+            "teeth_audit: %d rows, %d RED (named failures) + %d SURVIVE (positive controls), "
             "all as predicted; corpus_gate teeth folded in: PASS" % (len(rows), reds, survives)]
 
 
 if __name__ == "__main__":
-    print("baseline: target selftests pass unmutated")
-    rows = run(verbose=True)
-    bad = [r for r in rows if not r[4]]
-    import corpus_gate
-    ok_cg = corpus_gate.run_teeth(verbose=False)
-    print("  corpus_gate    synthetic-fixture teeth (folded in)   %s" % ("PASS" if ok_cg else "FAIL"))
-    print("\nteeth_audit: %s" % ("PASS (all as predicted)"
-                                 if (not bad and ok_cg) else "FAIL: %d mismatch" % (len(bad) + (0 if ok_cg else 1))))
-    check(not bad and ok_cg, "teeth_audit FAILED")
+    for line in selftest(verbose=True):
+        print(line)
+    print("teeth_audit: PASS (all as predicted)")

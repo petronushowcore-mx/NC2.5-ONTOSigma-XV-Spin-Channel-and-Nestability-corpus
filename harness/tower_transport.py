@@ -16,11 +16,11 @@ The typing, in code form:
     (Lemma 4.9); `derived_restriction` computes it and REJECTS non-image-
     preserving maps;
   * CARRIER-COHERENCE: the derived phi_l acts on lower STATES; the companion's
-    AUTOMATIC case is the AdmDyn edge-to-edge one. `induced_carrier_map` is a
-    derive-or-refuse convenience covering a SUPERSET of that case -- direct-edge,
-    reversed-edge, and collapse images (preferring an existing self-loop over a
-    collapse) -- and REJECTS anything else; whatever it refuses is exactly the
-    territory the companion says must be DECLARED;
+    AUTOMATIC case is the AdmDyn edge-to-edge one, with its edge action supplied.
+    From states alone, `induced_carrier_map` derives only unique direct/reversed
+    single-edge images or collapses (preferring one existing self-loop over a
+    collapse). Missing or ambiguous edge images are REJECTED; callers can supply
+    explicit carrier data to `transport_classify` instead;
   * verdicts per level are then Proposition 4.3 through the derived data
     (core_reduction.transport_classify, reused).
 
@@ -73,25 +73,30 @@ def derived_restriction(phi_u, nu, nu_prime):
 
 
 def induced_carrier_map(M, M_prime, phi_l):
-    """Derive-or-refuse carrier data (vmap, emap) for the derived phi_l on the
-    lower recurrence carrier. Covers a SUPERSET of the companion's automatic
-    (AdmDyn edge-to-edge) case: a carrier edge may map to a direct edge of the
-    post-carrier, to a reversed edge (sign -1), or collapse to a vertex (equal
-    endpoints -> empty path) -- an existing self-loop at that vertex is PREFERRED
-    over a collapse, since the two differ on pushforwards. Anything else is
-    rejected: in the companion's terms, carrier-coherence is then a declared
-    condition this helper refuses to invent."""
+    """Derive unique single-edge images (or collapses) from lower-state data.
+
+    At distinct endpoints either orientation of a target edge is eligible.
+    Multiple matches, including parallel edges or both orientations, are rejected.
+    At coincident endpoints the convention takes one self-loop in its stored
+    orientation before an empty path; multiple loops require explicit carrier data.
+    A missing non-collapse
+    image is rejected too. This is a convenience subset of coherent graph maps;
+    pass declared (vmap, emap) to transport_classify for general edge paths."""
     vmap = {v: phi_l[v] for v in M.V}
     edge_index = {}
     for j, (a, b) in enumerate(M_prime.E):
-        edge_index.setdefault((a, b), j)
+        edge_index.setdefault((a, b), []).append(j)
     emap = {}
     for i, (a, b) in enumerate(M.E):
         ia, ib = vmap[a], vmap[b]
-        if (ia, ib) in edge_index:                        # direct edge (incl. self-loop)
-            emap[i] = [(edge_index[(ia, ib)], +1)]
-        elif (ib, ia) in edge_index:
-            emap[i] = [(edge_index[(ib, ia)], -1)]
+        candidates = [(j, +1) for j in edge_index.get((ia, ib), [])]
+        if ia != ib:
+            candidates += [(j, -1) for j in edge_index.get((ib, ia), [])]
+        check(len(candidates) <= 1,
+              "carrier-coherence ambiguous: edge %r has multiple single-edge images; "
+              "explicit carrier data must be DECLARED" % ((a, b),))
+        if candidates:
+            emap[i] = candidates
         elif ia == ib:
             emap[i] = []                                  # collapse (no self-loop present)
         else:
@@ -266,8 +271,38 @@ def selftest():
         raise RuntimeError("W7: a non-edge, non-collapse image must be rejected")
     except AssertionError:
         pass
-    results.append("W7 carrier-coherence boundary: non-automatic case rejected "
-                   "(declared-condition territory): OK")
+    # State endpoints alone cannot select among distinct oriented edge lifts.
+    edge = Graph(["u", "v"], [("u", "v")])
+    vm = {"u": "x", "v": "y"}
+    collapsed = {"u": "x", "v": "x"}
+    for name, target, mapping in (
+            ("parallel-direct", Graph(["x", "y"], [("x", "y"), ("x", "y")]), vm),
+            ("parallel-reverse", Graph(["x", "y"], [("y", "x"), ("y", "x")]), vm),
+            ("opposite-orientations", Graph(["x", "y"], [("x", "y"), ("y", "x")]), vm),
+            ("parallel-loops", Graph(["x"], [("x", "x"), ("x", "x")]), collapsed)):
+        reason = None
+        try:
+            induced_carrier_map(edge, target, mapping)
+        except AssertionError as exc:
+            reason = str(exc)
+        check(reason is not None and reason.startswith("carrier-coherence ambiguous:"),
+              "W7: ambiguous %s lift must be refused explicitly" % name)
+    # Valid unique lifts must still work, even with parallel edges elsewhere.
+    for name, target, mapping, path in (
+            ("direct", Graph(["x", "y"], [("x", "y")]), vm, [(0, 1)]),
+            ("reverse", Graph(["x", "y"], [("y", "x")]), vm, [(0, -1)]),
+            ("loop", Graph(["x"], [("x", "x")]), collapsed, [(0, 1)]),
+            ("collapse", Graph(["x"], []), collapsed, []),
+            ("unrelated-parallels", Graph(["x", "y", "z"],
+                                          [("x", "y"), ("z", "z"), ("z", "z")]), vm, [(0, 1)])):
+        try:
+            actual = induced_carrier_map(edge, target, mapping)
+        except AssertionError:
+            actual = None
+        check(actual == (mapping, {0: path}),
+              "W7: unique %s lift must keep its declared edge data" % name)
+    results.append("W7 carrier-coherence boundary: missing/ambiguous lifts refused; "
+                   "unique direct/reverse/loop/collapse lifts accepted: OK")
 
     return results
 

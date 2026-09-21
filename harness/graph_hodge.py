@@ -204,15 +204,25 @@ def period(omega, cycle):
 
 def cycle_norm(omega, cycle, weights=None):
     """The NORM functional along a cycle: sum_e |omega(e)| * |z(e)| * w(e) -- the
-    local-channel magnitude reading (counting measure w = 1 by default; a declared
-    edge-weight mapping otherwise). Unlike the period it is NOT a homology pairing:
-    it is gauge-SENSITIVE (omega + delta f changes it) and cannot spuriously cancel."""
+    local-channel magnitude reading (counting measure w = 1 by default). Declared
+    weights must be positive on every traversed edge, where z(e) != 0; entries with
+    z(e) = 0 are ignored. It vanishes iff omega is zero on that active finite support,
+    not on the whole graph. For a general measure, zero integral means zero almost
+    everywhere; pointwise zero needs additional support and regularity conditions.
+    Unlike the period it is NOT a homology pairing: it is gauge-SENSITIVE
+    (omega + delta f changes it) and cannot spuriously cancel."""
     total = Fraction(0)
     for ei, coeff in cycle.items():
+        if coeff == 0:
+            continue
         v = omega.get(ei, Fraction(0))
         check(not isinstance(v, float),
               "cycle_norm: float cochain value on edge %r -- use Fraction" % (ei,))
-        w = Fraction(1) if weights is None else Fraction(weights[ei])
+        try:
+            w = Fraction(1) if weights is None else Fraction(weights[ei])
+        except (KeyError, IndexError):
+            raise AssertionError("cycle_norm: weights must cover every traversed edge") from None
+        check(w > 0, "cycle_norm: weights must be > 0 on every traversed edge")
         total += abs(v) * abs(coeff) * w
     return total
 
@@ -443,10 +453,10 @@ def selftest():
     df = coboundary(C6, f)
     for z in C6.fundamental_cycles():
         check(period(df, z) == 0, "coboundary must have zero period around every cycle")
-    # and a non-closed cochain generally does NOT (teeth: the self-test is not vacuous)
+    # and a non-exact cochain can have a nonzero period (teeth: the self-test is not vacuous)
     omega = {0: Fraction(1)}  # value 1 on one edge only -> not a coboundary
     nonzero = any(period(omega, z) != 0 for z in C6.fundamental_cycles())
-    check(nonzero, "period self-test must be non-vacuous (a non-closed cochain has nonzero period)")
+    check(nonzero, "period self-test must be non-vacuous (this non-exact cochain has nonzero period)")
     results.append("P2 coboundary period=0 (Lemma 3.3) + non-vacuous: OK")
 
     # --- P3: Lemma 3.6 transpose-adjunction <phi^* a, z> = <a, phi_* z> ----
@@ -461,7 +471,7 @@ def selftest():
     lhs = period(induced_pullback(emap, alpha), z_total)
     rhs = period(alpha, induced_pushforward(emap, z_total))
     check(lhs == rhs, "Lemma 3.6 adjunction <phi^* a,z> = <a,phi_* z> must hold: %s vs %s" % (lhs, rhs))
-    results.append("P3 Lemma-5 adjunction: OK")
+    results.append("P3 Lemma 3.6 adjunction: OK")
 
     # --- P4: m-cover DEGREE is COMPUTED, not asserted (H-F2 teeth) -------
     # phi_*[gamma_total] must equal m * [gamma_base]; degree read from the cycle class.
@@ -591,9 +601,30 @@ def selftest():
           "P11: norm must be gauge-sensitive (local channel moves under +delta f)")
     check(cycle_norm(ang, zg, weights={0: 2, 1: 2, 2: 2}) == 6,
           "P11: declared edge-weights scale the norm (measure datum is load-bearing)")
-    results.append("P11 gauge: period invariant, norm sensitive (two channels distinct): OK")
+    # Positive measure on the active support is required even for a zero field.
+    for om in ({0: Fraction(1)}, {}):
+        for label, bad_weights, reason in (
+                ("zero", {0: 0}, "cycle_norm: weights must be > 0 on every traversed edge"),
+                ("negative", {0: -1}, "cycle_norm: weights must be > 0 on every traversed edge"),
+                ("missing", {}, "cycle_norm: weights must cover every traversed edge")):
+            rejected = False
+            try:
+                cycle_norm(om, {0: 1}, bad_weights)
+            except AssertionError as exc:
+                check(str(exc) == reason, "P11w: %s weight must have its named rejection" % label)
+                rejected = True
+            check(rejected, "P11w: %s weight must be rejected" % label)
+    # No w >= 1 restriction on the norm itself; zero coefficients are not support.
+    try:
+        small_weight = cycle_norm({0: 2, 99: 9}, {0: 2, 99: 0}, {0: Fraction(1, 2)})
+        empty_support = cycle_norm({0: 7}, {0: 0}, {})
+    except (AssertionError, KeyError, IndexError) as exc:
+        raise AssertionError("P11w: positive weights on active support must be accepted") from exc
+    check(small_weight == 2 and empty_support == 0,
+          "P11w: weighted norm reads only the active cycle support")
+    results.append("P11 gauge split + positive complete norm weights on active support: OK")
 
-    # --- P12: channel inequality |period| <= norm; equality iff constant sign ---
+    # --- P12: w=1 equality iff nonzero contributions omega(e)*z(e) share a sign ---
     C4i, _ = _cycle_graph(4, label="i")
     zi = C4i.fundamental_cycles()[0]
     alt = {0: Fraction(1), 1: Fraction(-1), 2: Fraction(1), 3: Fraction(-1)}
@@ -608,7 +639,24 @@ def selftest():
     # weighted clause (w >= 1): the inequality persists with a declared measure datum
     check(abs(period(mixed, zi)) <= cycle_norm(mixed, zi, weights={e: 2 for e in range(4)}),
           "P12: weighted (w >= 1) norm still dominates the period")
-    results.append("P12 channel inequality: |period| <= norm; equality iff constant sign: OK")
+    # Mixed edge orientations: stored cochain signs alone do not determine equality.
+    signed_cycle = fc[0]
+    aligned = {e: Fraction(c) for e, c in signed_cycle.items()}
+    check(abs(period(aligned, signed_cycle)) == cycle_norm(aligned, signed_cycle) == 3,
+          "P12s: same-sign oriented contributions attain equality")
+    stored_positive = {e: Fraction(1) for e in signed_cycle}
+    check(abs(period(stored_positive, signed_cycle)) == 1
+          and cycle_norm(stored_positive, signed_cycle) == 3,
+          "P12s: mixed oriented contributions give strict inequality")
+    # Zero contributions, reversed cycles and repeated traversals obey the same iff.
+    for scale in (1, -2):
+        signed = {e: scale * c for e, c in signed_cycle.items()}
+        for om in ({}, {0: Fraction(2)}, aligned, stored_positive):
+            terms = [om.get(e, 0) * c for e, c in signed.items()]
+            one_sign = not (any(t > 0 for t in terms) and any(t < 0 for t in terms))
+            check((abs(period(om, signed)) == cycle_norm(om, signed)) == one_sign,
+                  "P12s: equality iff nonzero oriented contributions share one sign (w=1)")
+    results.append("P12 channel inequality: equality iff nonzero omega(e)*z(e) share a sign (w=1): OK")
 
     # --- P13: harmonic representative -- div 0, same periods, minimal L2 ---
     C3h, Vh = _cycle_graph(3, label="h")

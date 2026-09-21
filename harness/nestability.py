@@ -263,7 +263,7 @@ def selftest():
     two = Sub(["a", "b", "c"], [("a", "b"), ("a", "c")], {0: 4, 1: 1}, C=5)
     check(nestability_margin(two) == F(4, 5) and is_nestable(two),
           "N7: margin uses the cheapest admissible edge (1/5 burden -> 4/5 margin)")
-    # teeth: if the expensive edge alone existed, it would saturate and margin -> 0
+    # separate control: an edge of burden 5 saturates capacity 5, giving margin 0
     expensive = Sub(["a", "b"], [("a", "b")], {0: 5}, C=5)
     check(nestability_margin(expensive) == 0 and not is_nestable(expensive),
           "N7 teeth: a lone saturating edge gives margin 0")
@@ -290,6 +290,10 @@ def selftest():
           "N11: one lower window below a*C_i leaves the class")
     check(crossing_window([F(2), F(2), F(1)], 6) is None,
           "N11: without the band the stream can fail to cross by any horizon")
+    # First crossing is at window 2; membership still constrains window 3.
+    check(not in_drift_class([F(4), F(4), F(2)], [F(1), F(1), F(100)],
+                            F(1, 3), F(1, 10), 6, 10),
+          "N11: an upper window above eps*C_S leaves the class even after crossing")
     try:
         in_drift_class([F(2), F(-1)], [F(1), F(1)], F(1, 3), F(1, 10), 6, 10)
         raise RuntimeError("negative increments must be rejected")
@@ -305,7 +309,7 @@ def selftest():
         raise RuntimeError("streams shorter than N windows are outside Prop 2.10's hypothesis")
     except AssertionError:
         pass
-    results.append("N11 drift band load-bearing: sub-band exits the class; malformed rejected: OK")
+    results.append("N11 drift bands load-bearing: lower/late-upper violations exit the class; malformed rejected: OK")
 
     # --- N12: N*eps >= 1 -- clause (iii) honestly withheld ------------------
     # eps = 2/5 gives N*eps = 6/5 >= 1; image windows at the band accumulate

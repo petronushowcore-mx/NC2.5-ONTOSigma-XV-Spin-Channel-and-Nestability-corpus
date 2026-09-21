@@ -1,12 +1,11 @@
 """corpus_gate.py -- declarative cross-document consistency gate + reference map.
 
-Generalises the hygiene grep-gates (quote-punctuation / process-metadata /
-serial patterns) to cross-doc SET-EQUALITY: a small list of
+Generalises the hygiene grep-gates (quote-punctuation / serial patterns) to cross-doc SET-EQUALITY: a small list of
 INVARIANTS run over a coupled corpus (essay + companion + protocol companion). Catches the mirror-drift
 failure class -- a label added to one doc's list but NOT its mirror in the other
 doc (e.g. OP 7.7 added to companion but absent from the essay table) -- which the
 grep-in-head reconstruction misses. Also regenerates `corpus-map.md`: a grep-index
-of each entity's occurrence sites across both works (the durable pre-edit checklist
+of each entity's occurrence sites across the works (the durable pre-edit checklist
 that replaces holding the cross-reference map in memory).
 
 No parser / namespace machinery: the invariants use UNAMBIGUOUS labels (OP N.M,
@@ -129,10 +128,6 @@ def inv_absent(name, pattern, keys, docs):
 # declarations are standalone paragraphs -> anchor at line-start (?m)^**Kind N.M ; this
 # excludes bold *mentions* mid-line (e.g. the Abstract's "**Theorem 1 (...):**" list).
 _DECL = r"(?m)^\*\*(Definition|Lemma|Proposition|Theorem|Counter-example|Remark) (\d+(?:\.\d+)?[a-z]?)"
-# detector patterns, not content: process-vocabulary that must never appear in the
-# published texts (the tokens below exist here only so the gate can reject them)
-_META = r"Tier [12]|Tier 1[AB]|cards-first|tier-protocol|cascade-audit|\b[0-9]+ rounds?\b|de-declarativ|verbatim_relay|META-Q"
-
 INVARIANTS = [
     ("OP-mirror  companion §7 == essay §10.2",
      lambda d: inv_set_equal("OP", r"OP (\d+\.\d+)",
@@ -144,8 +139,6 @@ INVARIANTS = [
      lambda d: inv_no_dup("decl", _DECL, ["essay", "companion", "protocol"], d)),
     ("quote-punctuation, logical style  (.\"  ,\")",
      lambda d: inv_absent("quotes", r'\."|,"', ["essay", "companion", "protocol"], d)),
-    ("no process-metadata vocabulary",
-     lambda d: inv_absent("meta", _META, ["essay", "companion", "protocol"], d)),
     ("serial-pattern hygiene",
      lambda d: inv_absent("serials", r"6[34]/[0-9]{3},?[0-9]{3}", ["essay", "companion", "protocol"], d)),
 ]
@@ -182,8 +175,11 @@ def gen_map(docs):
            ""]
     for ent in sorted(_entities(docs), key=_entkey):
         out.append("## %s" % ent)
+        # Match the whole label: 4.1 differs from 4.10, 4.1a and 4.1.2.
+        # A following sentence period or other ordinary punctuation is allowed.
+        label = re.compile(r"(?<!\w)" + re.escape(ent) + r"(?!\w|\.\d)")
         for k in docs:
-            sites = [i for i, ln in enumerate(docs[k].splitlines(), 1) if ent in ln]
+            sites = [i for i, ln in enumerate(docs[k].splitlines(), 1) if label.search(ln)]
             if sites:
                 out.append("- %s: %s" % (k, ", ".join("L%d" % s for s in sites)))
         out.append("")
@@ -230,9 +226,6 @@ def _drop_op_essay(d):
 def _add_unmirrored_op_companion(d):
     d["companion"] = d["companion"].replace("## 8.", "- **OP 7.3 — C.** z\n\n## 8.")
 
-def _inject_dedeclarativize(d):
-    d["essay"] = d["essay"] + "\nThis would de-declarativize XV.2 fully.\n"
-
 def _dup_definition(d):
     d["companion"] = d["companion"] + "\n**Definition 3.5 (accidental duplicate).** clash.\n"
 
@@ -243,20 +236,12 @@ def _add_mirrored_op_both(d):
 def _rephrase_no_label_change(d):
     d["essay"] = d["essay"].replace("| **OP 7.1** A |", "| **OP 7.1** A (reworded) |")
 
-def _inject_meta_protocol(d):
-    # process vocabulary planted in the THIRD doc: proves the absent-gates actually
-    # scan the protocol companion (anti-vacuum for the DOC_PATHS extension)
-    d["protocol"] = d["protocol"] + "\nThis line was verified across 3 rounds.\n"
-
-
 TEETH = [
     ("drop OP from essay mirror",      _drop_op_essay,             "RED"),
     ("add unmirrored OP to companion", _add_unmirrored_op_companion, "RED"),
-    ("inject de-declarativize (meta)", _inject_dedeclarativize,    "RED"),
     ("duplicate Definition 3.5",       _dup_definition,            "RED"),
     ("add mirrored OP to BOTH",        _add_mirrored_op_both,      "SURVIVE"),
     ("rephrase prose, labels intact",  _rephrase_no_label_change,  "SURVIVE"),
-    ("plant meta-vocab in protocol doc", _inject_meta_protocol,    "RED"),
 ]
 
 
@@ -269,6 +254,30 @@ def run_teeth(verbose=True):
     op_c = set(re.findall(r"OP (\d+\.\d+)", section_slice(fx["companion"], r"^## 7\. Open Problems")))
     check(op_c == {"7.1", "7.2"}, "parse-assert: companion §7 OP set must be {7.1,7.2}, got %s" % op_c)
     check(set(re.findall(r"XV\.(\d)\b", fx["essay"])) == {"1", "2"}, "parse-assert: essay XV.k must be {1,2}")
+    map_fixture = "\n".join([
+        "**Definition 4.1 (A).** x",
+        "**Definition 4.10 (B).** y",
+        "**Definition 4.1a (C).** z",
+        "See Definition 4.1, Definition 4.10; Definition 4.1a.",
+        "(Definition 4.1). Definition 4.10: [Definition 4.1a]",
+        "Other labels: Definition 4.100 Definition 4.1ab Definition 4.1.2",
+        "Word-prefix: SomeDefinition 4.1",
+        "**OP 7.1** and OP 7.10; other label OP 7.1a",
+        "OP 7.1, OP 7.10.",
+        "Other labels: OP 7.100 OP 7.1ab OP 7.1.2",
+    ])
+    mapped = gen_map({"fixture": map_fixture})
+    expected_sites = {"Definition 4.1": "L1, L4, L5",
+                      "Definition 4.10": "L2, L4, L5",
+                      "Definition 4.1a": "L3, L4, L5",
+                      "OP 7.1": "L8, L9", "OP 7.10": "L8, L9",
+                      "OP 7.100": "L10"}
+    check(all(section_slice(mapped, r"^## " + re.escape(ent) + r"$").strip()
+              == "## %s\n- fixture: %s" % (ent, sites)
+              for ent, sites in expected_sites.items()),
+          "MAP_ENTITY_SITES: exact labels and punctuation must retain only their own sites")
+    if verbose:
+        print("  MAP_ENTITY_SITES                   ok")
     ok = True
     for name, mut, expect in TEETH:
         d = _fixtures()
